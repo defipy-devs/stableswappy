@@ -103,39 +103,25 @@ class TestStableswapImpLossShape(unittest.TestCase):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# calc_iloss — math correctness via independent reference
+# calc_iloss — checked against the pool's own swap math
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _reference_il(A, alpha, max_iter = 50, tol = 1e-9,
-                  epsilon_max = 0.95):
-    """Independent reference implementation of the same closed form.
+def _pool_il(A, amt_in, i = 0):
+    """Price and IL read off the pool's own swap math.
 
-    Mirrors StableswapImpLoss internals in a separate code path so
-    agreement between the two confirms the math landed correctly.
-    Returns IL on reachable delta, None on unreachable.
+    Trades amt_in of token i into a balanced 10000/10000 pool without a
+    fee, then compares the balances, at the pool's price, with the entry
+    amounts. Returns (alpha, il), alpha being the price of token 0.
     """
-    delta = abs(1.0 - alpha)
-    if delta == 0:
-        return 0.0
-
-    epsilon = delta * (A + 1) / (2 - delta)
-    for _ in range(max_iter):
-        if abs(epsilon) >= epsilon_max:
-            return None
-        alpha_A = A * (1 - epsilon**2)**2
-        new_eps = delta * (alpha_A + 1) / (2 - delta)
-        if abs(new_eps - epsilon) < tol:
-            epsilon = new_eps
-            break
-        epsilon = new_eps
-    if abs(epsilon) >= epsilon_max:
-        return None
-
-    u = epsilon**2 / ((4*A + 2) * (1 - epsilon**2))
-    S_over_D = 1 + u
-    v_lp = S_over_D * (1 - delta * (1 + epsilon) / 2)
-    v_hold = 1 - delta / 2
-    return (v_lp - v_hold) / v_hold
+    lp, _, _ = _build_pool(ampl = A, suffix = 'ref')
+    pool = lp.math_pool
+    pool.fee = 0
+    decimals = [6, 18]
+    pool.exchange(i, 1 - i, int(amt_in * 10**decimals[i]))
+    x, y = (b / 10**d for b, d in zip(pool.balances, decimals))
+    alpha = pool.dydx(0, 1)
+    hold = 10000 * alpha + 10000
+    return alpha, (x * alpha + y - hold) / hold
 
 
 class TestStableswapImpLossCorrectness(unittest.TestCase):
@@ -154,36 +140,27 @@ class TestStableswapImpLossCorrectness(unittest.TestCase):
         # (0, 1); the behavior at exactly alpha=1 is tested above.
         self.assertAlmostEqual(il.calc_iloss(1.0), 0.0, places = 10)
 
-    def test_matches_reference_at_low_A(self):
-        # At A=10, δ=0.05 is reachable. Primitive and independent
-        # reference should agree tightly.
-        lp, _, amt = _build_pool(ampl = 10, suffix = 'c3')
-        il = StableswapImpLoss(lp, amt)
-        result = il.calc_iloss(0.95)
-        expected = _reference_il(A = 10, alpha = 0.95)
-        self.assertIsNotNone(expected)
-        self.assertAlmostEqual(result, expected, places = 8)
+    def test_matches_pool_swap_math(self):
+        # From a small trade to one that all but drains the other side,
+        # in both directions.
+        for A in [1, 10, 100, 200]:
+            lp, _, amt = _build_pool(ampl = A, suffix = 'c3')
+            il = StableswapImpLoss(lp, amt)
+            for amt_in in [500, 2000, 5000, 8000]:
+                for i in [0, 1]:
+                    alpha, expected = _pool_il(A, amt_in, i)
+                    self.assertAlmostEqual(
+                        il.calc_iloss(alpha), expected, places = 6,
+                        msg = "A = {}, amt_in = {}, i = {}".format(A, amt_in, i),
+                    )
 
-    def test_matches_reference_across_range_low_A(self):
-        lp, _, amt = _build_pool(ampl = 10, suffix = 'c4')
-        il = StableswapImpLoss(lp, amt)
-        for alpha in [0.98, 0.95, 0.90, 1.02, 1.05, 1.10]:
-            result = il.calc_iloss(alpha)
-            expected = _reference_il(A = 10, alpha = alpha)
-            self.assertIsNotNone(expected)
-            self.assertAlmostEqual(
-                result, expected, places = 8,
-                msg = "alpha = {}".format(alpha),
-            )
-
-    def test_il_symmetric_around_peg(self):
-        # IL(alpha) == IL(2 - alpha) to leading order.
+    def test_il_same_from_either_asset(self):
+        # One asset at alpha is the other at 1/alpha.
         lp, _, amt = _build_pool(ampl = 10, suffix = 'c5')
         il = StableswapImpLoss(lp, amt)
-        for d in [0.02, 0.05, 0.08]:
-            down = il.calc_iloss(1.0 - d)
-            up = il.calc_iloss(1.0 + d)
-            self.assertAlmostEqual(down, up, places = 8)
+        for alpha in [0.98, 0.95, 0.80]:
+            self.assertAlmostEqual(
+                il.calc_iloss(alpha), il.calc_iloss(1 / alpha), places = 10)
 
     def test_il_is_non_positive(self):
         lp, _, amt = _build_pool(ampl = 10, suffix = 'c6')
@@ -215,15 +192,6 @@ class TestStableswapImpLossCorrectness(unittest.TestCase):
         # The key stableswap-IL counterintuition: higher A means
         # MORE IL at the same alpha, not less. (Strong negative
         # convexity of the invariant.)
-        #
-        # Care required here: at HIGH A, small alphas are literally
-        # UNREACHABLE — they'd require draining the pool past |ε|=0.95
-        # to achieve the implied arbitrage equilibrium. The test needs
-        # an (alpha, A_low, A_high) triple where both A values can
-        # actually reach that alpha.
-        #
-        # At A=10, delta<0.17 is reachable; at A=5, delta<0.32.
-        # alpha=0.90 (delta=0.10) is comfortably reachable at both.
         lp_low, _, amt_low = _build_pool(ampl = 5, suffix = 'c9a')
         lp_high, _, amt_high = _build_pool(ampl = 10, suffix = 'c9b')
         il_low = StableswapImpLoss(lp_low, amt_low)
@@ -248,33 +216,39 @@ class TestStableswapImpLossCorrectness(unittest.TestCase):
 
 class TestStableswapImpLossReachability(unittest.TestCase):
 
-    def test_high_A_small_depeg_raises(self):
-        # At A=200, a tiny depeg (δ=0.02) requires ε≈2, which is
-        # unreachable. Should raise DepegUnreachableError.
-        lp, _, amt = _build_pool(ampl = 200, suffix = 'r1')
+    def test_high_A_large_depeg_raises(self):
+        # At A=2000, alpha=0.90 needs |ε| > 0.95.
+        lp, _, amt = _build_pool(ampl = 2000, suffix = 'r1')
         il = StableswapImpLoss(lp, amt)
         with self.assertRaises(DepegUnreachableError):
-            il.calc_iloss(0.98)
+            il.calc_iloss(0.90)
 
     def test_unreachable_error_carries_context(self):
-        lp, _, amt = _build_pool(ampl = 200, suffix = 'r2')
+        lp, _, amt = _build_pool(ampl = 2000, suffix = 'r2')
         il = StableswapImpLoss(lp, amt)
-        try:
-            il.calc_iloss(0.98)
-            self.fail("Expected DepegUnreachableError")
-        except DepegUnreachableError as e:
-            self.assertEqual(e.alpha, 0.98)
-            self.assertEqual(e.A, 200)
-            # max_reachable_delta should be populated.
-            self.assertIsNotNone(e.max_reachable_delta)
+        with self.assertRaises(DepegUnreachableError) as ctx:
+            il.calc_iloss(0.90)
+        e = ctx.exception
+        self.assertEqual(e.alpha, 0.90)
+        self.assertEqual(e.A, 2000)
+        # The reported limit is the actual boundary.
+        il.calc_iloss(1 - 0.999 * e.max_reachable_delta)
+        with self.assertRaises(DepegUnreachableError):
+            il.calc_iloss(1 - 1.001 * e.max_reachable_delta)
 
     def test_unreachable_inherits_valueerror(self):
         # Callers that don't care about the distinction can catch
         # ValueError instead.
-        lp, _, amt = _build_pool(ampl = 200, suffix = 'r3')
+        lp, _, amt = _build_pool(ampl = 2000, suffix = 'r3')
         il = StableswapImpLoss(lp, amt)
         with self.assertRaises(ValueError):
-            il.calc_iloss(0.98)
+            il.calc_iloss(0.90)
+
+    def test_prices_the_pool_can_reach_are_not_rejected(self):
+        # Both raised before, though a swap takes the pool there.
+        for A, alpha in [(10, 0.80), (200, 0.98)]:
+            lp, _, amt = _build_pool(ampl = A, suffix = 'r5')
+            self.assertLess(StableswapImpLoss(lp, amt).calc_iloss(alpha), 0)
 
     def test_reachable_on_low_A(self):
         # At A=10, δ=0.05 is well within reachable. No exception.

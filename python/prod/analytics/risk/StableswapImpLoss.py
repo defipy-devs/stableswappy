@@ -16,18 +16,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License
 
-import math
+# Bisection steps when inverting ε given δ; enough to exhaust a float.
+_BISECT_ITER = 100
 
-
-# Fixed-point iteration parameters for inverting ε given δ.
-_FIXED_POINT_TOL = 1e-9
-_FIXED_POINT_MAX_ITER = 50
-
-# Reachability bound on |ε|. At |ε| = 1 the pool is fully drained; near 1
-# the leading-order expansion breaks down numerically. 0.95 gives a
-# comfortable safety margin while still covering realistic depeg
-# scenarios (on a test pool at A=200, 0.95 corresponds to roughly 30%
-# reachable depeg).
+# Reachability bound on |ε|. Any price in (0, 1] has a solution on the
+# invariant, but near |ε| = 1 one side of the pool is all but drained:
+# at 0.95 it holds 2.5% of the balances. Prices past that are reported
+# as unreachable.
 _EPSILON_MAX = 0.95
 
 
@@ -79,48 +74,41 @@ class StableswapImpLoss:
 
         Math
         ----
-        For a 2-asset stableswap with invariant
-        4A(x + y) + D = 4AD + D³/(4xy), parameterize by
-        ε = (x - y)/(x + y) and S = x + y. Substituting into the
-        invariant and solving to leading order in ε yields:
+        The pool's swap math (StableswapPoolMath) uses A·n, so for two
+        assets the invariant is
 
-            u = S/D - 1 = ε² / [(4A + 2)(1 - ε²)]
+            Ann·(x + y) + D = Ann·D + D³/(4xy),   Ann = 2A
 
-        The internal dydx (ratio of output to input from infinitesimal
-        swap) expands to:
+        (the whitepaper's 4A is a different convention for A). With
+        x the heavier side, ε = (x - y)/(x + y) and u = (x + y)/D - 1,
+        this becomes a cubic for u:
 
-            δ = 1 - dydx ≈ 2ε / (α_A + 1 + ε)
-            where α_A = A · (1 - ε²)²
+            (1 - ε²)·(Ann·u·(1 + u)² + 2u + u²) = ε²
 
-        Inverting for ε given δ:
+        and the marginal price gives the depeg, exactly:
 
-            ε = δ(α_A + 1) / (2 - δ)
+            δ = 1 - dydx = (x - y) / (x·(4·Ann·x·y² / D³ + 1))
 
-        This is a fixed-point equation because α_A depends on ε via
-        (1 - ε²)². Converges in 3-10 iterations for practical (δ, A).
+        δ rises with ε, so ε follows from δ by bisection. IL is then
+        the LP/hold value difference, from a balanced entry:
 
-        Once ε is known, IL follows from the LP/hold value difference:
-
-            v_LP   = S · (1 - δ(1 + ε) / 2)
+            v_LP   = D · (1 + u) · (1 - δ(1 + ε) / 2)
             v_hold = D · (1 - δ / 2)
             IL     = (v_LP - v_hold) / v_hold
 
         The alpha / delta convention
         ----------------------------
         `alpha` is the standard IL-world convention — ratio of
-        current-to-entry price of one asset. For stableswap, the two
-        assets are nominally pegged (entry price ≈ 1), so `alpha`
-        directly represents where the depegged asset sits relative
-        to peg. `delta = 1 - alpha` is the depeg magnitude; the
-        stableswap derivation is most naturally expressed in δ, but
-        the public API takes alpha for symmetry with the other IL
-        classes.
+        current-to-entry price of one asset in terms of the other.
+        For stableswap, the two assets are nominally pegged (entry
+        price ≈ 1), so `alpha` directly represents where the
+        depegged asset sits relative to peg. `delta = 1 - alpha` is
+        the depeg magnitude.
 
-        Stableswap IL is symmetric around the peg: IL(alpha) ==
-        IL(2 - alpha) to leading order, because the derivation uses
-        |δ| = |1 - alpha| throughout. alpha > 1 (asset above peg)
-        and alpha < 1 (asset below peg) produce the same magnitude
-        of IL.
+        One asset at alpha > 1 is the other at 1/alpha, and IL does
+        not depend on which one is the numeraire, so
+        IL(alpha) == IL(1/alpha). (IL(2 - alpha) is close to that
+        near the peg, but not equal.)
 
         The "strong negative convexity" property
         ----------------------------------------
@@ -138,23 +126,18 @@ class StableswapImpLoss:
 
         Reachability
         ------------
-        At A=200, an alpha very close to peg (say 0.98) would require
-        ε ≈ 2, which is physically impossible (|ε| must be < 1 for
-        y > 0). Real pools absorb arbitrage up to |ε| near 1 before
-        fully draining. The class raises DepegUnreachableError when
-        |ε| ≥ 0.95. Callers who want to tolerate unreachability
-        can catch ValueError (which DepegUnreachableError inherits
-        from).
+        At high A the price barely moves until the pool is nearly
+        drained: at A=2000, alpha = 0.90 already needs |ε| > 0.95.
+        The class raises DepegUnreachableError past |ε| = 0.95.
+        Callers who want to tolerate unreachability can catch
+        ValueError (which DepegUnreachableError inherits from).
 
         Scope limits
         ------------
         - 2-asset pools only in v1. Balancer-style N-asset
-          generalization is a natural next iteration; the invariant
-          generalizes but the leading-order inversion does not.
-        - Leading-order expansion. Accuracy is best for moderate
-          ε (say |ε| < 0.8); for near-drained pools higher-order
-          terms start to matter. Covers most realistic depeg
-          scenarios.
+          generalization is a natural next iteration.
+        - Balanced entry. The hold side is an equal amount of each
+          asset, whatever the pool's state at construction.
         - Fee exclusion. IL is computed from price divergence
           alone — accumulated fees are not netted in. Matches the
           UniswapImpLoss / BalancerImpLoss convention.
@@ -235,14 +218,13 @@ class StableswapImpLoss:
 
         """ calc_iloss
 
-            Closed-form stableswap IL at price ratio alpha.
+            Stableswap IL at price ratio alpha.
 
             Parameters
             ----------
             alpha : float
                 Price ratio of the depegged asset vs its peg. Must be
-                > 0. IL is symmetric around alpha=1; alpha=0.95 and
-                alpha=1.05 produce the same magnitude.
+                > 0. IL(alpha) == IL(1/alpha).
 
             Returns
             -------
@@ -264,13 +246,13 @@ class StableswapImpLoss:
                 "got {}".format(alpha)
             )
 
-        delta = abs(1.0 - alpha)
+        # Above peg, the other asset is the one below it, at 1/alpha.
+        delta = 1.0 - alpha if alpha <= 1 else 1.0 - 1.0 / alpha
 
-        # Exact peg case — no iteration needed.
+        # Exact peg case — nothing to invert.
         if delta == 0.0:
             return 0.0
 
-        # Invert ε from δ via fixed-point iteration.
         epsilon = self._solve_epsilon(delta)
         if epsilon is None:
             raise DepegUnreachableError(
@@ -278,18 +260,11 @@ class StableswapImpLoss:
                 max_reachable_delta = self._max_reachable_delta(),
             )
 
-        # IL closed form.
-        u = epsilon**2 / ((4 * self.A + 2) * (1 - epsilon**2))
-        S_over_D = 1 + u
-        v_lp_per_unit_D = S_over_D * (1 - delta * (1 + epsilon) / 2)
-        v_hold_per_unit_D = 1 - delta / 2
-
-        if v_hold_per_unit_D <= 0:
-            # Would only trigger for delta >= 2, i.e. alpha <= -1, which
-            # is already ruled out by the alpha > 0 check above.
-            return 0.0
-
-        return (v_lp_per_unit_D - v_hold_per_unit_D) / v_hold_per_unit_D
+        # (v_LP - v_hold) / v_hold with the 1's cancelled by hand, so that
+        # small losses keep their digits.
+        u = self._solve_u(epsilon)
+        v_diff = u * (1 - delta * (1 + epsilon) / 2) - delta * epsilon / 2
+        return v_diff / (1 - delta / 2)
 
     def calc_iloss_at_delta(self, delta):
 
@@ -358,13 +333,7 @@ class StableswapImpLoss:
         if dydx <= 0:
             return 0.0
 
-        # In the derivation, δ = 1 - dydx (signed); by symmetry we
-        # can take the absolute value to get magnitude.
-        delta = abs(1.0 - dydx)
-        if delta == 0.0:
-            return 0.0
-
-        return self.calc_iloss(1.0 - delta)
+        return self.calc_iloss(dydx)
 
     def hold_value(self):
 
@@ -385,55 +354,69 @@ class StableswapImpLoss:
 
     # ─── Internal helpers ──────────────────────────────────────────────
 
+    def _solve_u(self, epsilon):
+
+        """u = (x + y)/D - 1 at imbalance ε, from the invariant.
+
+        Newton from ε² / ((Ann + 2)(1 - ε²)), which is never below the
+        root. The left side is increasing and convex, so the steps only
+        go down.
+        """
+
+        Ann = self.A * self.n_assets
+        k = 1 - epsilon ** 2
+        u = epsilon ** 2 / ((Ann + 2) * k)
+        for _ in range(_BISECT_ITER):
+            f = k * (Ann * u * (1 + u) ** 2 + 2 * u + u ** 2) - epsilon ** 2
+            df = k * (Ann * (1 + u) * (1 + 3 * u) + 2 + 2 * u)
+            u_new = u - f / df
+            if u_new >= u:
+                break
+            u = u_new
+        return u
+
+    def _delta_at(self, epsilon):
+
+        """Depeg δ = 1 - dydx of the pool at imbalance ε."""
+
+        Ann = self.A * self.n_assets
+        S = 1 + self._solve_u(epsilon)
+        x = S * (1 + epsilon) / 2
+        y = S * (1 - epsilon) / 2
+        return (x - y) / (x * (4 * Ann * x * y ** 2 + 1))
+
     def _solve_epsilon(self, delta):
 
-        """Fixed-point iteration on ε given δ and self.A.
+        """Imbalance ε at which the pool's marginal price is 1 - δ.
 
-        Returns ε on convergence, or None if |ε| grew past the
-        reachability bound (indicating the caller's δ is too close
-        to peg for this high-A pool to accommodate).
+        Returns None if that takes |ε| past the reachability bound.
 
         Parameters
         ----------
         delta : float
-            Depeg magnitude (positive).
+            Depeg magnitude, in (0, 1).
 
         Returns
         -------
         float or None
-            Converged ε, or None if unreachable.
         """
 
-        # Seed with leading-order value.
-        epsilon = delta * (self.A + 1) / (2 - delta)
-
-        for _ in range(_FIXED_POINT_MAX_ITER):
-            if abs(epsilon) >= _EPSILON_MAX:
-                return None
-            alpha_A = self.A * (1 - epsilon ** 2) ** 2
-            epsilon_new = delta * (alpha_A + 1) / (2 - delta)
-            if abs(epsilon_new - epsilon) < _FIXED_POINT_TOL:
-                epsilon = epsilon_new
-                break
-            epsilon = epsilon_new
-
-        # Recheck post-iteration — solution may have grown past the
-        # bound in the later iterations.
-        if abs(epsilon) >= _EPSILON_MAX:
+        if delta > self._max_reachable_delta():
             return None
-        return epsilon
+
+        lo, hi = 0.0, _EPSILON_MAX
+        for _ in range(_BISECT_ITER):
+            mid = (lo + hi) / 2
+            if mid == lo or mid == hi:
+                break
+            if self._delta_at(mid) < delta:
+                lo = mid
+            else:
+                hi = mid
+        return hi
 
     def _max_reachable_delta(self):
 
-        """Coarse estimate of the largest δ this pool can reach.
+        """Depeg δ at the reachability bound |ε| = 0.95."""
 
-        Uses |ε| = 0.94 (just inside the reachability bound) and the
-        leading-order relation δ ≈ 2ε / (α_A + 1 + ε) to back out
-        the corresponding δ. Only used for error-message enrichment
-        on DepegUnreachableError, so approximate is fine.
-        """
-
-        eps = 0.94
-        alpha_A = self.A * (1 - eps ** 2) ** 2
-        # Rearranging δ = 2ε / (α_A + 1 + ε):
-        return 2 * eps / (alpha_A + 1 + eps)
+        return self._delta_at(_EPSILON_MAX)
