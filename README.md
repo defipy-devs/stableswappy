@@ -109,6 +109,14 @@ Liquidity: 216573027.91811988 <br/>
 
 10000 USDC was swapped for 9998.895308918858 DAI <br/><br/> 
 
+### Swap fee
+
+A pool charges 0.01% by default. Set `fee`, as a fraction, to use another rate:
+
+```
+exchg_data = StableswapExchangeData(vault = sgrp, symbol="LP", address="0x011", fee=0.0004)   # 0.04%
+```
+
 ## Testing
 
 Run the full test suite from the repo root:

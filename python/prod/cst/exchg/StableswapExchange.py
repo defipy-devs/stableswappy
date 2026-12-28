@@ -29,7 +29,8 @@ from .StableswapPoolMath import StableswapPoolMath
 import math
 
 GWEI_PRECISION = 18
-GWEI_SWAP_FEE = 1000000
+GWEI_SWAP_FEE = 1000000    # default, for pools built without a fee
+FEE_DENOMINATOR = 10**10
 MINIMUM_LIQUIDITY = 1e-15
 EXIT_FEE = 0
 
@@ -59,6 +60,9 @@ class StableswapExchange(IExchange):
         self.name = self.vault.get_name()
         self.symbol = exchg_struct.symbol
         self.addr = exchg_struct.address   
+        if exchg_struct.fee is not None and not 0 <= exchg_struct.fee < 1:
+            raise ValueError('Stableswap V1: fee must be a fraction in [0, 1); got {}'.format(exchg_struct.fee))
+        self.fee = GWEI_SWAP_FEE / FEE_DENOMINATOR if exchg_struct.fee is None else exchg_struct.fee
         self.tkn_reserves = {}
         self.tkn_decimals = {}
         self.tkn_fees = {}
@@ -111,7 +115,7 @@ class StableswapExchange(IExchange):
             rates = list(self.vault.get_rates().values())
 
             self.math_pool = StableswapPoolMath(A = ampl_coeff, D = decimal_amts, n = len(rates), 
-                                                rates = rates, fee = GWEI_SWAP_FEE)     
+                                                rates = rates, fee = round(self.fee * FEE_DENOMINATOR))     
             amt_liquidity_in = self.dec2amt(self.math_pool.tokens, GWEI_PRECISION) 
             
             if self.total_supply == 0:
