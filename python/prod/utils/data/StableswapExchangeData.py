@@ -17,9 +17,11 @@
 # limitations under the License
 
 from dataclasses import dataclass
+from typing import Optional
 from .ExchangeData import ExchangeData
 from ...vault import StableswapVault
 
 @dataclass
 class StableswapExchangeData(ExchangeData):
     vault: StableswapVault
+    fee: Optional[float] = None    # swap fee as a fraction (0.0004 = 0.04%); None = 0.01%
