@@ -11,6 +11,7 @@ Python package for Stableswap V1 modelling
 To install package:
 ```
 > git clone https://github.com/defipy-devs/stableswappy
+> cd stableswappy
 > pip install .
 ```
 or
@@ -25,8 +26,6 @@ for basic usage
 
 ```
 from stableswappy import *
-
-user_nm = 'user_test'
 
 user_nm = 'user_test'
 
@@ -103,6 +102,8 @@ lp.summary()
 
 print(f"{amt_tkn_in} {tkn_in.token_name} was swapped for {res['tkn_out_amt']} {tkn_out.token_name}")
 ```
+
+#### OUTPUT:
 Stableswap Exchange: DAI-USDC-USDT (LP) <br/>
 Reserves: DAI = 79556308.6645169, USDC = 81365068.187939, USDT = 55653253.910191 <br/>
 Liquidity: 216573027.91811988 <br/> 
